@@ -39,8 +39,8 @@ jobs:
         env:
           PW_CLIENT_ID: ${{ secrets.PW_CLIENT_ID }}
           PW_CLIENT_SECRET: ${{ secrets.PW_CLIENT_SECRET }}
-          PW_ORG_ID: ${{ secrets.PW_ORG_ID }}
-          HUBSPOT_TOKEN: ${{ secrets.HUBSPOT_TOKEN }}
+          PW_SYSTEM_ID: ${{ secrets.PW_SYSTEM_ID }}
+          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
           HS_OBJECT_TYPE: ${{ vars.HS_OBJECT_TYPE }}
           # Inputs go through env, not inline in the shell command.
           MODE: ${{ inputs.mode || 'live' }}
