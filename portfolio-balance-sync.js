@@ -10,10 +10,10 @@
  *   node portfolio-balance-sync.js --name="1114 8th St" --raw   # inspect GL, build BUCKETS
  *   node portfolio-balance-sync.js --name="1114 8th St" --dry   # compute, print, no HubSpot write
  *   node portfolio-balance-sync.js --name="1114 8th St"         # compute + upsert to HubSpot
- * Flags: --portfolio=<id> | --name=<text> | --dry | --raw
+ * Flags: --portfolio=<id> | --name=<text> | --dry | --raw | --since=YYYY-MM-DD (history start for Previous Balance)
  *
  * VERIFY against the Propertyware OpenAPI spec before first run:
- *   - query param names on /accounting/generalledger (portfolio / date filters)
+ *   - GL endpoint needs postDateStart/postDateEnd, max 30 days per call (handled by windowing)
  *   - GL transaction field names (amount, glAccountID, postDate, type)
  */
 
@@ -75,12 +75,28 @@ async function pwGetAll(path, params = {}) {
 
 const getPortfolios = () => pwGetAll("/portfolios");
 
-// Pull everything up to period end; "previous balance" needs history before period start.
-const getGLTransactions = (portfolioId, endDate) =>
-  pwGetAll("/accounting/generalledger", {
-    portfolioID: portfolioId, // VERIFY param name
-    endDate,                  // VERIFY param name
-  });
+// The GL endpoint requires a post date range of at most 30 days, so history is pulled in windows.
+const MAX_SPAN_DAYS = 29; // start + 29 = 30 days inclusive
+const isoDate = (d) => d.toISOString().slice(0, 10);
+const addDays = (iso, n) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return isoDate(d);
+};
+
+async function getGLTransactions(portfolioId, startDate, endDate) {
+  const seen = new Map();
+  for (let from = startDate; from <= endDate; from = addDays(from, MAX_SPAN_DAYS + 1)) {
+    const to = addDays(from, MAX_SPAN_DAYS) < endDate ? addDays(from, MAX_SPAN_DAYS) : endDate;
+    const page = await pwGetAll("/accounting/generalledger", {
+      portfolioID: portfolioId,
+      postDateStart: from,
+      postDateEnd: to,
+    });
+    for (const t of page) seen.set(t.id ?? `${from}:${seen.size}`, t); // de-dupe by id
+  }
+  return [...seen.values()];
+}
 
 // ---- Roll-up logic ------------------------------------------------------------
 function bucketOf(txn) {
@@ -194,6 +210,7 @@ async function main() {
   const idArg = arg("portfolio"); // --portfolio=123456
   const nameArg = arg("name");    // --name="1114 8th St"
   const { start, end } = monthRange();
+  const historyStart = arg("since") || process.env.HISTORY_START || "2025-01-01";
 
   let portfolios = await getPortfolios();
   if (idArg) portfolios = portfolios.filter((p) => String(p.id) === idArg);
@@ -201,19 +218,19 @@ async function main() {
   else portfolios = portfolios.filter((p) => p.active);
 
   if (!portfolios.length) throw new Error("No matching portfolio");
-  console.log(`${portfolios.length} portfolio(s), period ${start} -> ${end}`);
+  console.log(`${portfolios.length} portfolio(s), period ${start} -> ${end}, history from ${historyStart}`);
   portfolios.slice(0, 5).forEach((p) => console.log(`  ${p.id}  ${p.name}`));
 
   if (raw) {
     // Step 1: inspect the raw ledger for one portfolio. No HubSpot calls.
     const p = portfolios[0];
-    const txns = await getGLTransactions(p.id, end);
+    const txns = await getGLTransactions(p.id, historyStart, end);
     console.log(`${txns.length} GL transactions for ${p.name}`);
     return printAccountBreakdown(txns);
   }
 
   const rows = await pool(portfolios, CONFIG.concurrency, async (p) => {
-    const txns = await getGLTransactions(p.id, end);
+    const txns = await getGLTransactions(p.id, historyStart, end);
     const summary = computeSummary(txns, start, end);
     return {
       portfolioId: p.id,
