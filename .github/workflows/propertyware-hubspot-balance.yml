@@ -1,90 +1,57 @@
-
-name: Propertyware to HubSpot Portfolio Balance Sync
+name: Portfolio balance sync (Propertyware -> HubSpot)
 
 on:
-  # Allow manual runs from the Actions tab
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "raw = inspect GL only, dry = compute and print, live = write to HubSpot"
+        type: choice
+        options: [raw, dry, live]
+        default: raw
+      portfolio_name:
+        description: "Portfolio name contains (leave blank for ALL active portfolios)"
+        type: string
+        default: "1114 8th St"
+      portfolio_id:
+        description: "Portfolio ID (optional, overrides name)"
+        type: string
+        default: ""
+  # Enable only after the single-portfolio test matches the UI:
+  # schedule:
+  #   - cron: "0 4 * * *"   # daily 04:00 UTC
 
-  schedule:
-    # Daily at 06:00 UTC
-    - cron: "0 6 * * *"
-
-permissions:
-  contents: read
+concurrency:
+  group: portfolio-balance-sync
+  cancel-in-progress: false
 
 jobs:
-  sync-portfolio-balances:
+  sync:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
     steps:
-      # Download the repository code
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Install Python 3.12
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
+          node-version: 20
 
-      # Install the Python packages the script imports
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests beautifulsoup4 playwright
-
-      # Install the headless Chromium browser and its system libraries
-      - name: Install Playwright Chromium
-        run: |
-          python -m playwright install --with-deps chromium
-
-      # Run the sync
-      - name: Run Propertyware balance sync
+      - name: Run sync
         env:
-          # Propertyware API credentials
           PW_CLIENT_ID: ${{ secrets.PW_CLIENT_ID }}
           PW_CLIENT_SECRET: ${{ secrets.PW_CLIENT_SECRET }}
-          PW_SYSTEM_ID: ${{ secrets.PW_SYSTEM_ID }}
-
-          # Propertyware web login
-          PW_USERNAME: ${{ secrets.PW_USERNAME }}
-          PW_PASSWORD: ${{ secrets.PW_PASSWORD }}
-
-          # HubSpot private app token
-          HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
-
-          # Keep true while validating results
-          DRY_RUN: "true"
-
+          PW_ORG_ID: ${{ secrets.PW_ORG_ID }}
+          HUBSPOT_TOKEN: ${{ secrets.HUBSPOT_TOKEN }}
+          HS_OBJECT_TYPE: ${{ vars.HS_OBJECT_TYPE }}
+          # Inputs go through env, not inline in the shell command.
+          MODE: ${{ inputs.mode || 'live' }}
+          P_NAME: ${{ inputs.portfolio_name }}
+          P_ID: ${{ inputs.portfolio_id }}
         run: |
-          python propertyware_hubspot_balance_sync.py
-
-      # Save the audit CSV even if the run failed
-      - name: Upload balance audit report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: propertyware-balance-audit
-          path: propertyware_balance_results.csv
-          if-no-files-found: ignore
-          retention-days: 14
-
-      # Save debug screenshots
-      - name: Upload debug screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: propertyware-debug-screenshots
-          path: "*.png"
-          if-no-files-found: ignore
-          retention-days: 7
-
-      # Save the post-login diagnostic screenshot
-      - name: Upload Propertyware login diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: propertyware-login-diagnostics
-          path: propertyware_after_login.png
-          if-no-files-found: ignore
-          retention-days: 7
+          args=()
+          if [ -n "$P_ID" ]; then args+=("--portfolio=$P_ID")
+          elif [ -n "$P_NAME" ]; then args+=("--name=$P_NAME"); fi
+          case "$MODE" in
+            raw) args+=(--raw) ;;
+            dry) args+=(--dry) ;;
+          esac
+          node portfolio-balance-sync.js "${args[@]}"
