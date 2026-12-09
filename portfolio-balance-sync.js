@@ -23,13 +23,13 @@ const CONFIG = {
     headers: {
       "x-propertyware-client-id": process.env.PW_CLIENT_ID,
       "x-propertyware-client-secret": process.env.PW_CLIENT_SECRET,
-      "x-propertyware-organization-id": process.env.PW_ORG_ID,
+      "x-propertyware-system-id": process.env.PW_SYSTEM_ID,
       "Content-Type": "application/json",
     },
     pageSize: 500,
   },
   hs: {
-    token: process.env.HUBSPOT_TOKEN,
+    token: process.env.HUBSPOT_ACCESS_TOKEN,
     // Object that holds one record per portfolio (custom object or companies).
     objectType: process.env.HS_OBJECT_TYPE || "companies",
     idProperty: "pw_portfolio_id", // must be a unique-value property
