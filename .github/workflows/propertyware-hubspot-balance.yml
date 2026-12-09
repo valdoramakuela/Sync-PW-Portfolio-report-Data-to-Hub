@@ -12,6 +12,10 @@ on:
         description: "Portfolio name contains (leave blank for ALL active portfolios)"
         type: string
         default: "1114 8th St"
+      history_start:
+        description: "Pull GL history from this date (YYYY-MM-DD). Earlier = more API calls, more accurate Previous Balance"
+        type: string
+        default: "2025-01-01"
       portfolio_id:
         description: "Portfolio ID (optional, overrides name)"
         type: string
@@ -46,6 +50,7 @@ jobs:
           MODE: ${{ inputs.mode || 'live' }}
           P_NAME: ${{ inputs.portfolio_name }}
           P_ID: ${{ inputs.portfolio_id }}
+          HISTORY_START: ${{ inputs.history_start || '2025-01-01' }}
         run: |
           args=()
           if [ -n "$P_ID" ]; then args+=("--portfolio=$P_ID")
