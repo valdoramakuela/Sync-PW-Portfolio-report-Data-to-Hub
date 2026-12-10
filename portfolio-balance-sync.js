@@ -10,7 +10,17 @@
  *   Balances are cumulative through today (AS_OF_DATE / --asof=YYYY-MM-DD to override;
  *   REPORT_TIMEZONE picks which timezone defines "today", default UTC).
  *
+ * Fetch strategy (FETCH_MODE env: bulk | per_portfolio):
+ *   bulk          (default when syncing all portfolios) pulls the whole general ledger and
+ *                 all unpaid bills once, then groups them by portfolio. A few hundred API
+ *                 calls in total.
+ *   per_portfolio (default when a portfolio is selected) pulls each portfolio separately.
+ *
+ * Live mode only UPDATES existing HubSpot records (matched by portfolio name), in batches
+ * of 100, and skips records whose values have not changed.
+ *
  * Optional env:
+ *   SHOW_NAMES           comma-separated names to print in full during bulk runs
  *   HISTORY_START        GL history start (default 2025-01-01)
  *   ADD_BACK_OWNER_DRAWS "true" if the Propertyware balance does NOT reflect owner draws (default false)
  *   HS_ASOF_PROPERTY     HubSpot date property to stamp with the as-of date (default: none)
@@ -313,6 +323,61 @@ async function getGLTransactions(portfolioId, startDate, endDate) {
   return [...transactions.values()];
 }
 
+// Pulls the whole ledger (all portfolios) window by window and groups compact
+// entries by portfolio. Used for all-portfolio runs instead of ~23 calls per portfolio.
+async function getGLEntriesByPortfolio(startDate, endDate) {
+  const byPortfolio = new Map();
+  const seen = new Set();
+  let transactionCount = 0;
+
+  for (
+    let from = startDate;
+    from <= endDate;
+    from = addDays(from, MAX_SPAN_DAYS + 1)
+  ) {
+    const proposedEnd = addDays(from, MAX_SPAN_DAYS);
+    const to = proposedEnd < endDate ? proposedEnd : endDate;
+
+    console.log(`Retrieving full GL: ${from} -> ${to}`);
+
+    const page = await pwGetAll("/accounting/generalledger", {
+      postDateStart: from,
+      postDateEnd: to
+    });
+
+    for (const transaction of page) {
+      const key =
+        transaction.id !== undefined && transaction.id !== null
+          ? String(transaction.id)
+          : JSON.stringify(transaction);
+
+      if (seen.has(key)) continue;
+      seen.add(key);
+      transactionCount++;
+
+      for (const entry of transaction.glentries || []) {
+        if (entry.portfolioID === null || entry.portfolioID === undefined) continue;
+
+        const portfolioKey = String(entry.portfolioID);
+
+        if (!byPortfolio.has(portfolioKey)) byPortfolio.set(portfolioKey, []);
+
+        byPortfolio.get(portfolioKey).push({
+          transactionId: transaction.id ?? null,
+          transactionDate: transaction.txDate || null,
+          accountId: entry.glaccountID ?? null,
+          debit: Number(entry.debit || 0),
+          credit: Number(entry.credit || 0)
+        });
+      }
+    }
+
+    console.log(`  running total: ${transactionCount} transactions`);
+  }
+
+  return { byPortfolio, transactionCount };
+}
+
 function flattenGLEntries(transactions) {
   const entries = [];
 
@@ -496,33 +561,26 @@ function printPortfolioRecord(portfolio) {
 // PROPERTYWARE UNPAID BILLS
 // ============================================================
 
-async function getUnpaidBills(portfolioId) {
-  const bills = await pwGetAll("/bills", {
-    portfolioID: portfolioId,
-    paid: false
-  });
-
+// Outstanding amount per bill split. Signed on purpose: negative splits (credits)
+// reduce the total.
+function collectUnpaidSplits(bills, portfolioId = null) {
   const details = [];
-  let total = 0;
 
   for (const bill of bills) {
     const splits = Array.isArray(bill.billSplits) ? bill.billSplits : [];
 
     for (const split of splits) {
-      if (String(split.portfolioID) !== String(portfolioId)) continue;
+      if (portfolioId !== null && String(split.portfolioID) !== String(portfolioId)) continue;
       if (split.paid === true) continue;
 
       const amount = Number(split.amount || 0);
       const amountPaid = Number(split.amountPaid || 0);
-
-      // Signed on purpose: negative splits (credits) reduce the total.
       const outstanding = roundMoney(amount - amountPaid);
 
       if (Math.abs(outstanding) < 0.005) continue;
 
-      total += outstanding;
-
       details.push({
+        portfolioId: split.portfolioID ?? null,
         billId: bill.id,
         billNumber: bill.billNumber,
         billDate: bill.billDate,
@@ -536,12 +594,53 @@ async function getUnpaidBills(portfolioId) {
     }
   }
 
+  return details;
+}
+
+const sumOutstanding = details =>
+  roundMoney(details.reduce((total, d) => total + d.outstanding, 0));
+
+async function getUnpaidBills(portfolioId) {
+  const bills = await pwGetAll("/bills", {
+    portfolioID: portfolioId,
+    paid: false
+  });
+
+  const details = collectUnpaidSplits(bills, portfolioId);
+
   return {
-    unpaid_bills: roundMoney(total),
+    unpaid_bills: sumOutstanding(details),
     bill_count: details.length,
     bills_retrieved: bills.length,
     bills: details
   };
+}
+
+// All unpaid bills once, grouped by portfolio.
+async function getUnpaidBillsByPortfolio() {
+  const bills = await pwGetAll("/bills", { paid: false });
+
+  const grouped = new Map();
+
+  for (const detail of collectUnpaidSplits(bills)) {
+    const key = String(detail.portfolioId);
+
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(detail);
+  }
+
+  const totals = new Map();
+
+  for (const [key, details] of grouped) {
+    totals.set(key, {
+      unpaid_bills: sumOutstanding(details),
+      bill_count: details.length
+    });
+  }
+
+  console.log(`Unpaid bills found for ${totals.size} portfolio(s).`);
+
+  return totals;
 }
 
 
@@ -564,11 +663,16 @@ function validateBucketMapping() {
 // ============================================================
 
 function computeSummary(transactions, portfolioId, periodStart, asOf) {
-  validateBucketMapping();
-
   const entries = flattenGLEntries(transactions).filter(
     e => e.portfolioId === null || String(e.portfolioId) === String(portfolioId)
   );
+
+  return computeSummaryFromEntries(entries, periodStart, asOf);
+}
+
+// entries: [{ transactionId, transactionDate, accountId, debit, credit }] for ONE portfolio.
+function computeSummaryFromEntries(entries, periodStart, asOf) {
+  validateBucketMapping();
 
   const s = {
     bankBefore: 0,   // operating bank net before the current month
@@ -700,7 +804,11 @@ async function getHubSpotPortfolios() {
   while (true) {
     const params = new URLSearchParams({
       limit: "100",
-      properties: CONFIG.hs.nameProperty
+      properties: [
+        CONFIG.hs.nameProperty,
+        CONFIG.hs.balanceProperty,
+        CONFIG.hs.unpaidBillsProperty
+      ].join(",")
     });
 
     if (after) params.set("after", after);
@@ -721,49 +829,99 @@ async function getHubSpotPortfolios() {
   return records;
 }
 
-function findHubSpotPortfolio(records, portfolioName) {
-  const key = normalizeName(portfolioName);
+function indexHubSpotByName(records) {
+  const index = new Map();
 
-  const matches = records.filter(
-    record => normalizeName(record.properties?.[CONFIG.hs.nameProperty]) === key
-  );
+  for (const record of records) {
+    const key = normalizeName(record.properties?.[CONFIG.hs.nameProperty]);
 
-  if (matches.length === 0) {
-    throw new Error(
-      `No existing HubSpot Portfolio matches "${portfolioName}". No record will be created.`
-    );
+    if (!key) continue;
+    if (!index.has(key)) index.set(key, []);
+
+    index.get(key).push(record);
   }
 
-  if (matches.length > 1) {
-    throw new Error(
-      `Multiple HubSpot Portfolio records match "${portfolioName}". ` +
-      "Update refused to avoid modifying the wrong record."
-    );
-  }
-
-  return matches[0];
+  return index;
 }
 
-async function updateExistingHubSpotPortfolio(recordId, summary, unpaidBills) {
-  const properties = {
-    [CONFIG.hs.balanceProperty]: summary.ending_balance.toFixed(2),
-    [CONFIG.hs.unpaidBillsProperty]: unpaidBills.toFixed(2)
-  };
+// Never guesses: zero or several name matches are reported, not updated.
+function lookupHubSpotPortfolio(index, portfolioName) {
+  const matches = index.get(normalizeName(portfolioName)) || [];
+
+  if (matches.length === 0) return { status: "none" };
+  if (matches.length > 1) return { status: "duplicate", count: matches.length };
+
+  return { status: "match", record: matches[0] };
+}
+
+const hsValueChanged = (current, next) =>
+  current === null ||
+  current === undefined ||
+  current === "" ||
+  Math.abs(Number(current) - Number(next)) >= 0.005;
+
+// Returns only the properties that differ from HubSpot, or null if nothing changed.
+function buildHubSpotUpdate(record, summary, unpaidBills) {
+  const properties = {};
+  const current = record.properties || {};
+
+  if (hsValueChanged(current[CONFIG.hs.balanceProperty], summary.ending_balance)) {
+    properties[CONFIG.hs.balanceProperty] = summary.ending_balance.toFixed(2);
+  }
+
+  if (hsValueChanged(current[CONFIG.hs.unpaidBillsProperty], unpaidBills)) {
+    properties[CONFIG.hs.unpaidBillsProperty] = unpaidBills.toFixed(2);
+  }
+
+  if (!Object.keys(properties).length) return null;
 
   if (CONFIG.hs.asOfProperty) {
     properties[CONFIG.hs.asOfProperty] = summary.as_of_date;
   }
 
-  await request(
-    `${CONFIG.hs.base}/crm/v3/objects/${CONFIG.hs.objectType}/${recordId}`,
-    {
-      method: "PATCH",
-      headers: hsHeaders(),
-      body: JSON.stringify({ properties })
-    }
-  );
+  return properties;
+}
 
-  console.log(`Updated existing HubSpot Portfolio record ${recordId}.`);
+// Updates existing records only, 100 per request. Never creates records.
+async function batchUpdateHubSpot(updates) {
+  const url =
+    `${CONFIG.hs.base}/crm/v3/objects/${CONFIG.hs.objectType}/batch/update`;
+
+  let updated = 0;
+  const failed = [];
+
+  for (let i = 0; i < updates.length; i += 100) {
+    const chunk = updates.slice(i, i + 100);
+
+    try {
+      const result = await request(url, {
+        method: "POST",
+        headers: hsHeaders(),
+        body: JSON.stringify({
+          inputs: chunk.map(u => ({ id: u.id, properties: u.properties }))
+        })
+      });
+
+      const errors = result?.errors || [];
+
+      if (errors.length) {
+        console.error(`HubSpot reported ${errors.length} error(s) in this batch.`);
+        errors.slice(0, 5).forEach(e => console.error(JSON.stringify(e).slice(0, 400)));
+        failed.push(...chunk.map(u => ({ name: u.name, error: "batch reported errors" })));
+      } else {
+        updated += chunk.length;
+      }
+
+      console.log(`HubSpot batch ${Math.floor(i / 100) + 1}: ${chunk.length} record(s) sent.`);
+    } catch (error) {
+      console.error(`HubSpot batch failed: ${error.message}`);
+      failed.push(...chunk.map(u => ({ name: u.name, error: error.message })));
+    }
+
+    await sleep(250);
+  }
+
+  return { updated, failed };
 }
 
 
@@ -819,10 +977,25 @@ async function main() {
     console.warn(`WARNING: ${message}`);
   }
 
+  const filtered = Boolean(
+    arg("portfolio") || process.env.P_ID || arg("name") || process.env.P_NAME
+  );
+
+  const fetchMode = String(
+    process.env.FETCH_MODE || (filtered ? "per_portfolio" : "bulk")
+  ).toLowerCase();
+
+  if (!["bulk", "per_portfolio"].includes(fetchMode)) {
+    throw new Error(`Invalid FETCH_MODE "${fetchMode}". Use bulk or per_portfolio.`);
+  }
+
+  const bulk = mode !== "raw" && fetchMode === "bulk";
+
   console.log("\n======================================");
   console.log("PROPERTYWARE -> HUBSPOT BALANCE SYNC");
   console.log("======================================");
   console.log(`MODE: ${mode}`);
+  console.log(`Fetch strategy: ${bulk ? "bulk (whole ledger once)" : "per portfolio"}`);
   console.log(`Balances as of: ${asOf} (month starts ${start})`);
   console.log(`History start: ${historyStart}`);
   console.log(`Owner draws added back to balance: ${CONFIG.addBackOwnerDraws}`);
@@ -836,6 +1009,7 @@ async function main() {
 
   console.log(`\n${selected.length} portfolio(s) selected.`);
   selected.slice(0, 20).forEach(p => console.log(`  ${p.id} | ${p.name}`));
+  if (selected.length > 20) console.log(`  ... and ${selected.length - 20} more`);
 
   // ---------------- RAW: GL accounts + bill details, no HubSpot ----------------
   if (mode === "raw") {
@@ -869,63 +1043,124 @@ async function main() {
   // ---------------- DRY / LIVE ----------------
   validateBucketMapping();
 
-  let hubSpotRecords = null;
+  let hubSpotIndex = null;
 
   if (mode === "live") {
-    hubSpotRecords = await getHubSpotPortfolios();
+    hubSpotIndex = indexHubSpotByName(await getHubSpotPortfolios());
   } else if (CONFIG.hs.token) {
     try {
-      hubSpotRecords = await getHubSpotPortfolios();
+      hubSpotIndex = indexHubSpotByName(await getHubSpotPortfolios());
     } catch (error) {
       console.warn(`HubSpot lookup skipped in dry run: ${error.message}`);
     }
   }
 
+  let glByPortfolio = null;
+  let billsByPortfolio = null;
+
+  if (bulk) {
+    const gl = await getGLEntriesByPortfolio(historyStart, asOf);
+
+    // Guard: an empty ledger would turn every balance into 0.
+    if (gl.transactionCount === 0) {
+      throw new Error(
+        "Bulk GL fetch returned no transactions. Refusing to continue. " +
+        "Check the API response or run with FETCH_MODE=per_portfolio."
+      );
+    }
+
+    console.log(
+      `Bulk GL: ${gl.transactionCount} transactions across ${gl.byPortfolio.size} portfolio(s).`
+    );
+
+    glByPortfolio = gl.byPortfolio;
+    billsByPortfolio = await getUnpaidBillsByPortfolio();
+  }
+
+  const showNames = String(process.env.SHOW_NAMES || "")
+    .split(",")
+    .map(normalizeName)
+    .filter(Boolean);
+
   const results = [];
   const failures = [];
+  const updates = [];
+  const unmatched = [];
+  const duplicates = [];
+  let unchanged = 0;
 
   for (const portfolio of selected) {
-    console.log(`\nProcessing ${portfolio.name} (${portfolio.id}).`);
-
     try {
-      const transactions = await getGLTransactions(portfolio.id, historyStart, asOf);
-      const summary = computeSummary(transactions, portfolio.id, start, asOf);
+      let summary;
+      let bills;
+      let transactions = null;
 
-      if (mode === "dry" && selected.length === 1) {
-        printBalanceDecomposition(transactions, portfolio.id, asOf);
-        printPortfolioRecord(portfolio);
+      if (bulk) {
+        summary = computeSummaryFromEntries(
+          glByPortfolio.get(String(portfolio.id)) || [],
+          start,
+          asOf
+        );
+
+        bills = billsByPortfolio.get(String(portfolio.id)) ||
+          { unpaid_bills: 0, bill_count: 0 };
+      } else {
+        console.log(`\nProcessing ${portfolio.name} (${portfolio.id}).`);
+
+        transactions = await getGLTransactions(portfolio.id, historyStart, asOf);
+        summary = computeSummary(transactions, portfolio.id, start, asOf);
+        bills = await getUnpaidBills(portfolio.id);
       }
-      const bills = await getUnpaidBills(portfolio.id);
 
       const result = {
         portfolioId: portfolio.id,
         portfolioName: portfolio.name,
-        transactionCount: transactions.length,
         ...summary,
         unpaid_bills: bills.unpaid_bills,
         unpaid_bill_count: bills.bill_count
       };
 
       results.push(result);
-      console.log(JSON.stringify(result, null, 2));
 
-      if (mode === "dry") {
-        if (hubSpotRecords) {
-          try {
-            const match = findHubSpotPortfolio(hubSpotRecords, portfolio.name);
-            console.log(`[DRY RUN] HubSpot match found: record ${match.id}.`);
-          } catch (error) {
-            console.warn(`[DRY RUN] ${error.message}`);
-          }
-        }
+      const verbose =
+        !bulk ||
+        showNames.some(name => normalizeName(portfolio.name).includes(name));
 
-        console.log(`[DRY RUN] No HubSpot changes for ${portfolio.name}.`);
-        continue;
+      if (verbose) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(
+          `${portfolio.name} | balance ${summary.ending_balance.toFixed(2)} | ` +
+          `unpaid bills ${bills.unpaid_bills.toFixed(2)}`
+        );
       }
 
-      const record = findHubSpotPortfolio(hubSpotRecords, portfolio.name);
-      await updateExistingHubSpotPortfolio(record.id, summary, bills.unpaid_bills);
-      await sleep(150);
+      if (!bulk && mode === "dry" && selected.length === 1) {
+        printBalanceDecomposition(transactions, portfolio.id, asOf);
+        printPortfolioRecord(portfolio);
+      }
+
+      if (!hubSpotIndex) continue;
+
+      const match = lookupHubSpotPortfolio(hubSpotIndex, portfolio.name);
+
+      if (match.status === "none") {
+        unmatched.push(portfolio.name);
+      } else if (match.status === "duplicate") {
+        duplicates.push(`${portfolio.name} (${match.count} HubSpot records)`);
+      } else {
+        const properties = buildHubSpotUpdate(match.record, summary, bills.unpaid_bills);
+
+        if (!properties) {
+          unchanged++;
+        } else {
+          updates.push({
+            id: match.record.id,
+            name: portfolio.name,
+            properties
+          });
+        }
+      }
     } catch (error) {
       // One bad portfolio must not stop the rest.
       console.error(`FAILED ${portfolio.name} (${portfolio.id}): ${error.message}`);
@@ -933,14 +1168,56 @@ async function main() {
     }
   }
 
+  // A named single-portfolio live run must fail loudly if it cannot find its record.
+  if (mode === "live" && filtered) {
+    unmatched.forEach(name =>
+      failures.push({ name, error: "No existing HubSpot Portfolio matches. Nothing created." })
+    );
+    duplicates.forEach(name =>
+      failures.push({ name, error: "Multiple HubSpot Portfolio records match. Update refused." })
+    );
+  }
+
+  let updated = 0;
+
+  if (mode === "live" && updates.length) {
+    const outcome = await batchUpdateHubSpot(updates);
+    updated = outcome.updated;
+    failures.push(...outcome.failed);
+  }
+
   console.log("\n======================================");
   console.log("RUN SUMMARY");
   console.log("======================================");
-  console.log(`Processed: ${results.length}, failed: ${failures.length}`);
+  console.log(JSON.stringify({
+    mode,
+    asOf,
+    portfoliosProcessed: results.length,
+    hubspot: {
+      checked: hubSpotIndex !== null,
+      changed: updates.length,
+      unchanged,
+      updatedInHubSpot: mode === "live" ? updated : "dry run: nothing written",
+      noHubSpotRecord: unmatched.length,
+      duplicateHubSpotRecords: duplicates.length
+    },
+    failed: failures.length
+  }, null, 2));
+
+  if (unmatched.length) {
+    console.log(`\nNo HubSpot Portfolio record (first 25 of ${unmatched.length}):`);
+    unmatched.slice(0, 25).forEach(name => console.log(`  ${name}`));
+  }
+
+  if (duplicates.length) {
+    console.log(`\nDuplicate names in HubSpot, skipped (first 25 of ${duplicates.length}):`);
+    duplicates.slice(0, 25).forEach(name => console.log(`  ${name}`));
+  }
 
   if (failures.length) {
-    console.log(JSON.stringify(failures, null, 2));
-    throw new Error(`${failures.length} portfolio(s) failed.`);
+    console.log("\nFailures:");
+    console.log(JSON.stringify(failures.slice(0, 50), null, 2));
+    throw new Error(`${failures.length} failure(s).`);
   }
 
   if (mode === "dry") {
