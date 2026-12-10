@@ -66,6 +66,7 @@ const CONFIG = {
 //               already inside the bank balance).
 // mgmtFee     = reporting only.
 // adjustment  = "Adjustments to Owner Payment" accounts (if any).
+// heldFunds   = accounts whose cash is in the bank but not the portfolio's.
 //
 // Verify cashOper/escrow IDs in raw mode (see the "bucket" column).
 
@@ -84,7 +85,13 @@ const BUCKETS = {
     1822294101 // MANAGE
   ]),
 
-  adjustment: new Set([])
+  adjustment: new Set([]),
+
+  // Non-bank accounts whose cash sits in the operating bank account but is NOT
+  // portfolio money (e.g. tenant prepayments, security deposits held there).
+  // Their cash effect is subtracted from the balance. Fill in from the
+  // "WHERE THE BANK BALANCE COMES FROM" table.
+  heldFunds: new Set([])
 };
 
 
@@ -414,6 +421,63 @@ function printAccountBreakdown(transactions, portfolioId) {
 }
 
 
+// Explains the operating bank balance by the accounts on the other side of each
+// bank entry. In a balanced transaction, bank net debit = net credit of the other
+// entries, so this table adds up to the bank balance and shows what it is made of
+// (rent, repairs, security deposits, prepayments, ...).
+function printBalanceDecomposition(transactions, portfolioId, asOf) {
+  const rows = new Map();
+  let bankNet = 0;
+
+  for (const t of transactions) {
+    if (!t.txDate || t.txDate > asOf) continue;
+
+    for (const e of t.glentries || []) {
+      if (e.portfolioID !== null && e.portfolioID !== undefined &&
+          String(e.portfolioID) !== String(portfolioId)) continue;
+
+      const id = Number(e.glaccountID);
+      const debit = Number(e.debit || 0);
+      const credit = Number(e.credit || 0);
+
+      if (BUCKETS.cashOper.has(id)) {
+        bankNet += debit - credit;
+        continue;
+      }
+
+      const key = `${String(e.glaccountCode || "UNKNOWN").toUpperCase()} | ${id}`;
+      if (!rows.has(key)) {
+        rows.set(key, {
+          account: key,
+          entries: 0,
+          cashEffect: 0,
+          bucket: Object.keys(BUCKETS).filter(b => BUCKETS[b].has(id)).join("+") || "-"
+        });
+      }
+      const row = rows.get(key);
+      row.entries++;
+      row.cashEffect += credit - debit;
+    }
+  }
+
+  const table = [...rows.values()]
+    .map(r => ({ ...r, cashEffect: roundMoney(r.cashEffect) }))
+    .sort((a, b) => Math.abs(b.cashEffect) - Math.abs(a.cashEffect));
+
+  const explained = roundMoney(table.reduce((a, r) => a + r.cashEffect, 0));
+
+  console.log("\n======================================");
+  console.log(`WHERE THE BANK BALANCE COMES FROM (through ${asOf})`);
+  console.log("======================================");
+  console.table(table);
+  console.log(JSON.stringify({
+    bankNet: roundMoney(bankNet),
+    explainedByOtherAccounts: explained,
+    difference: roundMoney(bankNet - explained)
+  }, null, 2));
+}
+
+
 // ============================================================
 // PROPERTYWARE UNPAID BILLS
 // ============================================================
@@ -500,7 +564,9 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
     adjustments: 0,  // month to date
     escrow: 0,       // running balance through asOf
     drawsBefore: 0,
-    drawsMtd: 0
+    drawsMtd: 0,
+    heldBefore: 0,   // held funds (credit-positive) before the current month
+    heldToDate: 0    // held funds through asOf
   };
 
   for (const entry of entries) {
@@ -513,8 +579,9 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
     const isOwnerDraw = BUCKETS.ownerDraw.has(id);
     const isMgmtFee = BUCKETS.mgmtFee.has(id);
     const isAdjustment = BUCKETS.adjustment.has(id);
+    const isHeld = BUCKETS.heldFunds.has(id);
 
-    if (!isBank && !isEscrow && !isOwnerDraw && !isMgmtFee && !isAdjustment) continue;
+    if (!isBank && !isEscrow && !isOwnerDraw && !isMgmtFee && !isAdjustment && !isHeld) continue;
 
     if (!entry.transactionDate) {
       throw new Error(`GL transaction ${entry.transactionId} has no txDate.`);
@@ -528,6 +595,13 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
 
     if (isEscrow) {
       s.escrow += debitPositive;
+      continue;
+    }
+
+    if (isHeld) {
+      const cash = entry.credit - entry.debit; // cash effect of this entry on the bank
+      s.heldToDate += cash;
+      if (before) s.heldBefore += cash;
       continue;
     }
 
@@ -559,8 +633,10 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
   // Draws are already inside the bank balance. Only add them back if the
   // Propertyware screen turns out not to reflect them.
   const addBack = CONFIG.addBackOwnerDraws;
-  const endingBalance = addBack ? bankEnding + drawsToDate : bankEnding;
-  const previousBalance = addBack ? s.bankBefore + s.drawsBefore : s.bankBefore;
+  const endingBalance =
+    (addBack ? bankEnding + drawsToDate : bankEnding) - s.heldToDate;
+  const previousBalance =
+    (addBack ? s.bankBefore + s.drawsBefore : s.bankBefore) - s.heldBefore;
 
   return {
     as_of_date: asOf,
@@ -578,8 +654,10 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
     available_to_portfolio: null,
 
     // Both candidates, so a UI comparison shows which basis Propertyware uses.
-    balance_including_owner_draws: roundMoney(bankEnding),
-    balance_before_owner_draws: roundMoney(bankEnding + drawsToDate),
+    held_funds_excluded: roundMoney(s.heldToDate),
+    bank_balance_raw: roundMoney(bankEnding),
+    balance_including_owner_draws: roundMoney(bankEnding - s.heldToDate),
+    balance_before_owner_draws: roundMoney(bankEnding + drawsToDate - s.heldToDate),
     owner_draws_to_date: roundMoney(drawsToDate),
     owner_draws_added_back: addBack
   };
@@ -754,6 +832,7 @@ async function main() {
     const transactions = await getGLTransactions(portfolio.id, historyStart, asOf);
     console.log(`${transactions.length} GL transactions retrieved.`);
     printAccountBreakdown(transactions, portfolio.id);
+    printBalanceDecomposition(transactions, portfolio.id, asOf);
 
     const bills = await getUnpaidBills(portfolio.id);
 
@@ -795,6 +874,10 @@ async function main() {
     try {
       const transactions = await getGLTransactions(portfolio.id, historyStart, asOf);
       const summary = computeSummary(transactions, portfolio.id, start, asOf);
+
+      if (mode === "dry" && selected.length === 1) {
+        printBalanceDecomposition(transactions, portfolio.id, asOf);
+      }
       const bills = await getUnpaidBills(portfolio.id);
 
       const result = {
