@@ -529,6 +529,7 @@ function printAccountBreakdown(transactions) {
 // PROPERTYWARE UNPAID BILLS DIAGNOSTIC
 // ============================================================
 
+
 async function inspectPortfolioBills(portfolioId) {
   console.log("\n======================================");
   console.log("PROPERTYWARE UNPAID BILLS DIAGNOSTIC");
@@ -543,30 +544,81 @@ async function inspectPortfolioBills(portfolioId) {
     paid: false
   });
 
-  console.log(`Bills retrieved: ${bills.length}`);
+  const billDetails = [];
 
-  console.log("\nFIRST 10 BILL RECORDS:");
+  let totalOutstanding = 0;
 
-  console.log(
-    JSON.stringify(bills.slice(0, 10), null, 2)
-  );
+  for (const bill of bills) {
+    const splits = Array.isArray(bill.billSplits)
+      ? bill.billSplits
+      : [];
 
-  console.log("\nBILL FIELD NAMES:");
+    for (const split of splits) {
+      if (
+        String(split.portfolioID) !== String(portfolioId)
+      ) {
+        continue;
+      }
 
-  if (bills.length > 0) {
-    console.log(
-      Object.keys(bills[0]).join(", ")
-    );
-  } else {
-    console.log(
-      "No unpaid bills returned for this portfolio."
-    );
+      if (split.paid === true) {
+        continue;
+      }
+
+      const amount = Number(split.amount || 0);
+      const amountPaid = Number(split.amountPaid || 0);
+
+      // Preserve signed allocations, including negative credits.
+      const outstanding = roundMoney(
+        amount - amountPaid
+      );
+
+      if (Math.abs(outstanding) < 0.005) {
+        continue;
+      }
+
+      totalOutstanding += outstanding;
+
+      billDetails.push({
+        billId: bill.id,
+        billNumber: bill.billNumber,
+        billDate: bill.billDate,
+        dueDate: bill.dueDate,
+        portfolioId: split.portfolioID,
+        accountId: split.glAccountID,
+        account: split.comments || "",
+        amount: roundMoney(amount),
+        amountPaid: roundMoney(amountPaid),
+        outstanding
+      });
+    }
   }
 
-  console.log("\nBills diagnostic completed.");
+  totalOutstanding = roundMoney(totalOutstanding);
 
-  return bills;
+  console.log("\n======================================");
+  console.log("PORTFOLIO BILL DETAILS");
+  console.log("======================================");
+
+  console.table(billDetails);
+
+  console.log("\n======================================");
+  console.log("UNPAID BILLS SUMMARY");
+  console.log("======================================");
+
+  console.log(JSON.stringify({
+    portfolioId,
+    billsRetrieved: bills.length,
+    portfolioBillSplits: billDetails.length,
+    unpaidBills: totalOutstanding
+  }, null, 2));
+
+  return {
+    unpaid_bills: totalOutstanding,
+    bill_count: billDetails.length,
+    bills: billDetails
+  };
 }
+
 
 
 // ============================================================
