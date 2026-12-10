@@ -16,7 +16,8 @@
  *                 calls in total.
  *   per_portfolio (default when a portfolio is selected) pulls each portfolio separately.
  *
- * Live mode only UPDATES existing HubSpot records (matched by portfolio name), in batches
+ * Live mode only UPDATES existing HubSpot records (matched by portfolio abbreviation:
+ * Propertyware "Portfolio Abbreviation" = HubSpot geekly_portfolio_abbreviation), in batches
  * of 100, and skips records whose values have not changed.
  *
  * Optional env:
@@ -49,6 +50,7 @@ const CONFIG = {
     token: process.env.HUBSPOT_ACCESS_TOKEN,
     objectType: process.env.HS_OBJECT_TYPE || "2-11351437",
     nameProperty: "geekly_portfolio_name",
+    abbreviationProperty: "geekly_portfolio_abbreviation",
     balanceProperty: "total_portfolio_balance",
     unpaidBillsProperty: "unpaid_bills_by_portfolio",
     asOfProperty: process.env.HS_ASOF_PROPERTY || ""
@@ -141,6 +143,20 @@ function roundMoney(value) {
 
 function normalizeName(value) {
   return String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+// Propertyware "Portfolio Abbreviation". The REST field is expected to be "abbreviation";
+// the alternatives are a safety net. Raw mode prints the full record to confirm.
+function portfolioAbbreviation(portfolio) {
+  for (const key of ["abbreviation", "portfolioAbbreviation", "Abbreviation"]) {
+    const value = portfolio?.[key];
+
+    if (value !== null && value !== undefined && String(value).trim()) {
+      return String(value).trim();
+    }
+  }
+
+  return "";
 }
 
 function isoDate(date) {
@@ -806,6 +822,7 @@ async function getHubSpotPortfolios() {
       limit: "100",
       properties: [
         CONFIG.hs.nameProperty,
+        CONFIG.hs.abbreviationProperty,
         CONFIG.hs.balanceProperty,
         CONFIG.hs.unpaidBillsProperty
       ].join(",")
@@ -829,11 +846,11 @@ async function getHubSpotPortfolios() {
   return records;
 }
 
-function indexHubSpotByName(records) {
+function indexHubSpotByAbbreviation(records) {
   const index = new Map();
 
   for (const record of records) {
-    const key = normalizeName(record.properties?.[CONFIG.hs.nameProperty]);
+    const key = normalizeName(record.properties?.[CONFIG.hs.abbreviationProperty]);
 
     if (!key) continue;
     if (!index.has(key)) index.set(key, []);
@@ -844,9 +861,14 @@ function indexHubSpotByName(records) {
   return index;
 }
 
-// Never guesses: zero or several name matches are reported, not updated.
-function lookupHubSpotPortfolio(index, portfolioName) {
-  const matches = index.get(normalizeName(portfolioName)) || [];
+// Matches on abbreviation only. Never guesses: no abbreviation, no match, or several
+// matches are reported, not updated.
+function lookupHubSpotPortfolio(index, portfolio) {
+  const abbreviation = portfolioAbbreviation(portfolio);
+
+  if (!abbreviation) return { status: "no_abbreviation" };
+
+  const matches = index.get(normalizeName(abbreviation)) || [];
 
   if (matches.length === 0) return { status: "none" };
   if (matches.length > 1) return { status: "duplicate", count: matches.length };
@@ -1043,13 +1065,20 @@ async function main() {
   // ---------------- DRY / LIVE ----------------
   validateBucketMapping();
 
+  if (!selected.some(p => portfolioAbbreviation(p))) {
+    throw new Error(
+      "None of the selected Propertyware portfolios has an abbreviation. " +
+      "Run raw mode and check the PORTFOLIO RECORD output for the abbreviation field name."
+    );
+  }
+
   let hubSpotIndex = null;
 
   if (mode === "live") {
-    hubSpotIndex = indexHubSpotByName(await getHubSpotPortfolios());
+    hubSpotIndex = indexHubSpotByAbbreviation(await getHubSpotPortfolios());
   } else if (CONFIG.hs.token) {
     try {
-      hubSpotIndex = indexHubSpotByName(await getHubSpotPortfolios());
+      hubSpotIndex = indexHubSpotByAbbreviation(await getHubSpotPortfolios());
     } catch (error) {
       console.warn(`HubSpot lookup skipped in dry run: ${error.message}`);
     }
@@ -1087,6 +1116,7 @@ async function main() {
   const updates = [];
   const unmatched = [];
   const duplicates = [];
+  const noAbbreviation = [];
   let unchanged = 0;
 
   for (const portfolio of selected) {
@@ -1115,6 +1145,7 @@ async function main() {
       const result = {
         portfolioId: portfolio.id,
         portfolioName: portfolio.name,
+        abbreviation: portfolioAbbreviation(portfolio),
         ...summary,
         unpaid_bills: bills.unpaid_bills,
         unpaid_bill_count: bills.bill_count
@@ -1142,12 +1173,15 @@ async function main() {
 
       if (!hubSpotIndex) continue;
 
-      const match = lookupHubSpotPortfolio(hubSpotIndex, portfolio.name);
+      const match = lookupHubSpotPortfolio(hubSpotIndex, portfolio);
+      const label = `${portfolio.name} [${portfolioAbbreviation(portfolio) || "no abbreviation"}]`;
 
-      if (match.status === "none") {
-        unmatched.push(portfolio.name);
+      if (match.status === "no_abbreviation") {
+        noAbbreviation.push(portfolio.name);
+      } else if (match.status === "none") {
+        unmatched.push(label);
       } else if (match.status === "duplicate") {
-        duplicates.push(`${portfolio.name} (${match.count} HubSpot records)`);
+        duplicates.push(`${label} (${match.count} HubSpot records)`);
       } else {
         const properties = buildHubSpotUpdate(match.record, summary, bills.unpaid_bills);
 
@@ -1170,6 +1204,9 @@ async function main() {
 
   // A named single-portfolio live run must fail loudly if it cannot find its record.
   if (mode === "live" && filtered) {
+    noAbbreviation.forEach(name =>
+      failures.push({ name, error: "Propertyware portfolio has no abbreviation. Nothing updated." })
+    );
     unmatched.forEach(name =>
       failures.push({ name, error: "No existing HubSpot Portfolio matches. Nothing created." })
     );
@@ -1199,6 +1236,7 @@ async function main() {
       unchanged,
       updatedInHubSpot: mode === "live" ? updated : "dry run: nothing written",
       noHubSpotRecord: unmatched.length,
+      propertywareWithoutAbbreviation: noAbbreviation.length,
       duplicateHubSpotRecords: duplicates.length
     },
     failed: failures.length
@@ -1209,8 +1247,13 @@ async function main() {
     unmatched.slice(0, 25).forEach(name => console.log(`  ${name}`));
   }
 
+  if (noAbbreviation.length) {
+    console.log(`\nPropertyware portfolios with no abbreviation, skipped (first 25 of ${noAbbreviation.length}):`);
+    noAbbreviation.slice(0, 25).forEach(name => console.log(`  ${name}`));
+  }
+
   if (duplicates.length) {
-    console.log(`\nDuplicate names in HubSpot, skipped (first 25 of ${duplicates.length}):`);
+    console.log(`\nDuplicate abbreviations in HubSpot, skipped (first 25 of ${duplicates.length}):`);
     duplicates.slice(0, 25).forEach(name => console.log(`  ${name}`));
   }
 
