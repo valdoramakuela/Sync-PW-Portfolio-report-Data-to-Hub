@@ -79,11 +79,22 @@ const CONFIG = {
 // ============================================================
 
 const BUCKETS = {
-  income: new Set([]),
-  expense: new Set([]),
+  // Verified from Weijia Yao's December 2026 GL.
+  income: new Set([
+    1822294081 // RENT
+  ]),
+
+  expense: new Set([
+    1822294101 // MANAGE
+  ]),
+
   adjustment: new Set([]),
+
   escrow: new Set([]),
-  mgmtFee: new Set([])
+
+  mgmtFee: new Set([
+    1822294101 // MANAGE - reporting only, not deducted twice
+  ])
 };
 
 
