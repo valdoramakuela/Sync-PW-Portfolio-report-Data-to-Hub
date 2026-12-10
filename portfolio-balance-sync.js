@@ -1117,7 +1117,18 @@ async function main() {
   const unmatched = [];
   const duplicates = [];
   const noAbbreviation = [];
+  const sharedAbbreviation = [];
   let unchanged = 0;
+
+  // Two Propertyware portfolios with the same abbreviation would fight over one HubSpot
+  // record, so both are skipped and reported.
+  const abbreviationCounts = new Map();
+
+  for (const p of portfolios.filter(x => x.active !== false)) {
+    const key = normalizeName(portfolioAbbreviation(p));
+
+    if (key) abbreviationCounts.set(key, (abbreviationCounts.get(key) || 0) + 1);
+  }
 
   for (const portfolio of selected) {
     try {
@@ -1173,8 +1184,14 @@ async function main() {
 
       if (!hubSpotIndex) continue;
 
-      const match = lookupHubSpotPortfolio(hubSpotIndex, portfolio);
       const label = `${portfolio.name} [${portfolioAbbreviation(portfolio) || "no abbreviation"}]`;
+
+      if ((abbreviationCounts.get(normalizeName(portfolioAbbreviation(portfolio))) || 0) > 1) {
+        sharedAbbreviation.push(label);
+        continue;
+      }
+
+      const match = lookupHubSpotPortfolio(hubSpotIndex, portfolio);
 
       if (match.status === "no_abbreviation") {
         noAbbreviation.push(portfolio.name);
@@ -1207,6 +1224,9 @@ async function main() {
     noAbbreviation.forEach(name =>
       failures.push({ name, error: "Propertyware portfolio has no abbreviation. Nothing updated." })
     );
+    sharedAbbreviation.forEach(name =>
+      failures.push({ name, error: "Abbreviation is shared with another active Propertyware portfolio. Nothing updated." })
+    );
     unmatched.forEach(name =>
       failures.push({ name, error: "No existing HubSpot Portfolio matches. Nothing created." })
     );
@@ -1237,6 +1257,7 @@ async function main() {
       updatedInHubSpot: mode === "live" ? updated : "dry run: nothing written",
       noHubSpotRecord: unmatched.length,
       propertywareWithoutAbbreviation: noAbbreviation.length,
+      propertywareSharedAbbreviation: sharedAbbreviation.length,
       duplicateHubSpotRecords: duplicates.length
     },
     failed: failures.length
@@ -1250,6 +1271,11 @@ async function main() {
   if (noAbbreviation.length) {
     console.log(`\nPropertyware portfolios with no abbreviation, skipped (first 25 of ${noAbbreviation.length}):`);
     noAbbreviation.slice(0, 25).forEach(name => console.log(`  ${name}`));
+  }
+
+  if (sharedAbbreviation.length) {
+    console.log(`\nAbbreviation shared by several Propertyware portfolios, skipped (first 25 of ${sharedAbbreviation.length}):`);
+    sharedAbbreviation.slice(0, 25).forEach(name => console.log(`  ${name}`));
   }
 
   if (duplicates.length) {
