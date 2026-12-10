@@ -1,17 +1,16 @@
-
 /**
  * Propertyware -> HubSpot Portfolio Balance Sync
  *
  * MODES:
- *   raw  = Inspect Propertyware GL and unpaid bills.
- *   dry  = Calculate balances without updating HubSpot.
+ *   raw  = Inspect Propertyware GL transactions and account totals.
+ *   dry  = Calculate balances after GL account mapping is configured.
  *   live = Update existing HubSpot Portfolio records only.
  *
  * IMPORTANT:
- *   - Propertyware GL transactions contain nested glentries.
- *   - GL account mappings must be verified.
- *   - Unpaid Bills is inspected separately through /bills.
- *   - No HubSpot records are ever created.
+ *   - Propertyware transactions contain nested glentries.
+ *   - GL account mappings must be verified before calculations.
+ *   - Unpaid Bills requires a separately verified data source.
+ *   - No HubSpot records are ever created by this script.
  *
  * Node.js 20+
  */
@@ -34,8 +33,14 @@ const CONFIG = {
   hs: {
     base: "https://api.hubapi.com",
     token: process.env.HUBSPOT_ACCESS_TOKEN,
+
+    // Nomadic HubSpot Portfolio custom object.
     objectType: process.env.HS_OBJECT_TYPE || "2-11351437",
+
+    // Existing HubSpot property used to match portfolio names.
     nameProperty: "geekly_portfolio_name",
+
+    // Existing HubSpot properties to update.
     balanceProperty: "total_portfolio_balance",
     unpaidBillsProperty: "unpaid_bills_by_portfolio"
   },
@@ -48,8 +53,32 @@ const CONFIG = {
 // ============================================================
 // GL ACCOUNT MAPPING
 // ============================================================
+//
+// These sets MUST be populated using the actual account IDs
+// returned by the raw GitHub Actions diagnostic.
+//
+// Do not guess account IDs.
+//
+// income:
+//   Income accounts, normally credit balances.
+//
+// expense:
+//   Expense accounts, normally debit balances.
+//
+// adjustment:
+//   Adjustments to Owner Payment.
+//
+// escrow:
+//   Escrow / security deposit liability accounts.
+//
+// mgmtFee:
+//   Optional subset of expense accounts for reporting.
+//   Management fees are NOT subtracted a second time.
+//
+// ============================================================
 
 const BUCKETS = {
+  // Verified from Weijia Yao's December 2026 GL.
   income: new Set([
     1822294081 // RENT
   ]),
@@ -63,7 +92,7 @@ const BUCKETS = {
   escrow: new Set([]),
 
   mgmtFee: new Set([
-    1822294101 // MANAGE - reporting only
+    1822294101 // MANAGE - reporting only, not deducted twice
   ])
 };
 
@@ -76,9 +105,7 @@ function requireEnvironment(name) {
   const value = process.env[name];
 
   if (!value || !String(value).trim()) {
-    throw new Error(
-      `Missing required environment variable: ${name}`
-    );
+    throw new Error(`Missing required environment variable: ${name}`);
   }
 
   return value;
@@ -102,9 +129,7 @@ const sleep = ms =>
 
 
 function roundMoney(value) {
-  return Math.round(
-    (Number(value) + Number.EPSILON) * 100
-  ) / 100;
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
 
@@ -224,23 +249,18 @@ function extractArray(payload) {
       "items",
       "results",
       "portfolios",
-      "transactions",
-      "bills"
+      "transactions"
     ]) {
       if (Array.isArray(payload[key])) {
         return payload[key];
       }
 
-      if (
-        payload[key] &&
-        typeof payload[key] === "object"
-      ) {
+      if (payload[key] && typeof payload[key] === "object") {
         for (const nestedKey of [
           "items",
           "results",
           "portfolios",
-          "transactions",
-          "bills"
+          "transactions"
         ]) {
           if (Array.isArray(payload[key][nestedKey])) {
             return payload[key][nestedKey];
@@ -313,6 +333,7 @@ async function getPortfolios() {
 function monthRange() {
   const today = new Date();
 
+  // Use the current UTC date as the report cutoff.
   const year = today.getUTCFullYear();
   const month = today.getUTCMonth();
 
@@ -365,19 +386,15 @@ async function getGLTransactions(
     );
 
     for (const transaction of page) {
-      if (
-        transaction.id !== undefined &&
-        transaction.id !== null
-      ) {
+      if (transaction.id !== undefined && transaction.id !== null) {
         transactions.set(
           String(transaction.id),
           transaction
         );
       } else {
-        transactions.set(
-          JSON.stringify(transaction),
-          transaction
-        );
+        const key = JSON.stringify(transaction);
+
+        transactions.set(key, transaction);
       }
     }
   }
@@ -401,20 +418,28 @@ function flattenGLEntries(transactions) {
     for (const entry of glEntries) {
       entries.push({
         transactionId: transaction.id ?? null,
+
+        // Actual date field from the supplied API response.
         transactionDate: transaction.txDate || null,
+
         transactionType: transaction.transactionType || "",
         transactionComment: transaction.comment || "",
+
         glEntryId: entry.id ?? null,
         portfolioId: entry.portfolioID ?? null,
 
+        // Actual field names from Propertyware.
         accountCode: String(
           entry.glaccountCode || "UNKNOWN"
         ).toUpperCase(),
 
         accountId: entry.glaccountID ?? null,
+
         accountName: entry.glaccountName || "",
+
         debit: Number(entry.debit || 0),
         credit: Number(entry.credit || 0),
+
         entryComment: entry.comment || ""
       });
     }
@@ -474,9 +499,6 @@ function printAccountBreakdown(transactions) {
       a.accountCode.localeCompare(b.accountCode)
     );
 
-  // FIX: Keep the GL totals calculation separate.
-  // Do not call asynchronous functions inside this reduce.
-
   const totals = entries.reduce(
     (result, entry) => {
       result.debit += entry.debit;
@@ -523,102 +545,6 @@ function printAccountBreakdown(transactions) {
 
   console.log("\nRaw GL inspection completed.");
 }
-
-
-// ============================================================
-// PROPERTYWARE UNPAID BILLS DIAGNOSTIC
-// ============================================================
-
-
-async function inspectPortfolioBills(portfolioId) {
-  console.log("\n======================================");
-  console.log("PROPERTYWARE UNPAID BILLS DIAGNOSTIC");
-  console.log("======================================");
-
-  console.log(
-    `Inspecting bills for portfolio ID: ${portfolioId}`
-  );
-
-  const bills = await pwGetAll("/bills", {
-    portfolioID: portfolioId,
-    paid: false
-  });
-
-  const billDetails = [];
-
-  let totalOutstanding = 0;
-
-  for (const bill of bills) {
-    const splits = Array.isArray(bill.billSplits)
-      ? bill.billSplits
-      : [];
-
-    for (const split of splits) {
-      if (
-        String(split.portfolioID) !== String(portfolioId)
-      ) {
-        continue;
-      }
-
-      if (split.paid === true) {
-        continue;
-      }
-
-      const amount = Number(split.amount || 0);
-      const amountPaid = Number(split.amountPaid || 0);
-
-      // Preserve signed allocations, including negative credits.
-      const outstanding = roundMoney(
-        amount - amountPaid
-      );
-
-      if (Math.abs(outstanding) < 0.005) {
-        continue;
-      }
-
-      totalOutstanding += outstanding;
-
-      billDetails.push({
-        billId: bill.id,
-        billNumber: bill.billNumber,
-        billDate: bill.billDate,
-        dueDate: bill.dueDate,
-        portfolioId: split.portfolioID,
-        accountId: split.glAccountID,
-        account: split.comments || "",
-        amount: roundMoney(amount),
-        amountPaid: roundMoney(amountPaid),
-        outstanding
-      });
-    }
-  }
-
-  totalOutstanding = roundMoney(totalOutstanding);
-
-  console.log("\n======================================");
-  console.log("PORTFOLIO BILL DETAILS");
-  console.log("======================================");
-
-  console.table(billDetails);
-
-  console.log("\n======================================");
-  console.log("UNPAID BILLS SUMMARY");
-  console.log("======================================");
-
-  console.log(JSON.stringify({
-    portfolioId,
-    billsRetrieved: bills.length,
-    portfolioBillSplits: billDetails.length,
-    unpaidBills: totalOutstanding
-  }, null, 2));
-
-  return {
-    unpaid_bills: totalOutstanding,
-    bill_count: billDetails.length,
-    bills: billDetails
-  };
-}
-
 
 
 // ============================================================
@@ -695,15 +621,20 @@ function computeSummary(
       );
     }
 
+    // Propertyware sample shows debit and credit separately.
+    // Income and liability accounts normally have credit balances.
+    // Expense accounts normally have debit balances.
     const incomeAmount = entry.credit - entry.debit;
     const expenseAmount = entry.debit - entry.credit;
     const liabilityAmount = entry.credit - entry.debit;
 
+    // Escrow is a running balance, not a monthly expense.
     if (isEscrow) {
       summary.escrow += liabilityAmount;
       continue;
     }
 
+    // Opening balance: all transactions before this month's start.
     if (entry.transactionDate < periodStart) {
       if (isIncome) {
         summary.previousBalance += incomeAmount;
@@ -716,6 +647,7 @@ function computeSummary(
       continue;
     }
 
+    // Ignore transactions outside the requested statement period.
     if (entry.transactionDate > periodEnd) {
       continue;
     }
@@ -729,6 +661,7 @@ function computeSummary(
     }
 
     if (isManagementFee) {
+      // Subset of expenses; never subtract this again.
       summary.managementFees += expenseAmount;
     }
 
@@ -775,6 +708,7 @@ function computeSummary(
 
     available_to_portfolio: null,
 
+    // Not derived from the supplied GL response.
     unpaid_bills: null
   };
 }
@@ -971,6 +905,7 @@ async function main() {
   console.log(`Statement period: ${start} -> ${end}`);
   console.log(`History start: ${historyStart}`);
 
+  // Retrieve Propertyware portfolios.
   const portfolios = await getPortfolios();
 
   const selected = selectPortfolios(portfolios);
@@ -991,13 +926,7 @@ async function main() {
     );
   });
 
-
-  // ----------------------------------------------------------
-  // RAW MODE
-  // Inspect GL and Bills for the first selected portfolio.
-  // No HubSpot requests or writes are performed.
-  // ----------------------------------------------------------
-
+  // RAW MODE: no HubSpot requests or writes.
   if (mode === "raw") {
     const portfolio = selected[0];
 
@@ -1017,21 +946,13 @@ async function main() {
 
     printAccountBreakdown(transactions);
 
-    // FIX: Bills diagnostic runs here, outside the GL reduce.
-    await inspectPortfolioBills(portfolio.id);
-
-    console.log("\nRAW DIAGNOSTICS COMPLETE.");
-
     return;
   }
 
-
-  // ----------------------------------------------------------
-  // DRY / LIVE MODE
-  // ----------------------------------------------------------
-
+  // DRY / LIVE need verified account mappings.
   validateBucketMapping();
 
+  // Retrieve HubSpot records only after the GL mapping is valid.
   const hubSpotRecords = await getHubSpotPortfolios();
 
   const results = [];
@@ -1074,6 +995,7 @@ async function main() {
       continue;
     }
 
+    // LIVE mode: refuse to proceed without verified unpaid bills.
     if (summary.unpaid_bills === null) {
       throw new Error(
         `LIVE UPDATE BLOCKED for ${portfolio.name}: ` +
@@ -1110,13 +1032,11 @@ async function main() {
 }
 
 
-// ============================================================
-// START
-// ============================================================
-
 main().catch(error => {
   console.error("\nSYNC FAILED:");
   console.error(error.stack || error.message);
 
   process.exit(1);
 });
+
+i will need to first test with one portfolio
