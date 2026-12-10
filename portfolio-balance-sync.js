@@ -59,7 +59,7 @@ const CONFIG = {
   addBackOwnerDraws:
     String(process.env.ADD_BACK_OWNER_DRAWS || "false").toLowerCase() === "true",
 
-  requestTimeout: 60000
+  requestTimeout: 180000
 };
 
 
@@ -210,23 +210,71 @@ function reportDates() {
 // HTTP REQUEST HELPER
 // ============================================================
 
+
 async function request(url, options = {}, attempt = 0) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), CONFIG.requestTimeout);
+  const timeout = setTimeout(
+    () => controller.abort(),
+    CONFIG.requestTimeout
+  );
+
+  const method = String(options.method || "GET").toUpperCase();
 
   let response;
 
   try {
-    response = await fetch(url, { ...options, signal: controller.signal });
+    response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+
+  } catch (error) {
+    clearTimeout(timeout);
+
+    // Retry timed-out GET requests only.
+    // Do not retry writes because their outcome may be uncertain.
+    if (
+      error.name === "AbortError" &&
+      method === "GET" &&
+      attempt < 3
+    ) {
+      const wait = 2000 * (attempt + 1);
+
+      console.warn(
+        `Propertyware request timed out. ` +
+        `Retry ${attempt + 1}/3 in ${wait / 1000}s.`
+      );
+
+      await sleep(wait);
+
+      return request(url, options, attempt + 1);
+    }
+
+    throw error;
+
   } finally {
     clearTimeout(timeout);
   }
 
-  if ((response.status === 429 || response.status >= 500) && attempt < 5) {
-    const retryAfter = Number(response.headers.get("retry-after"));
-    const wait = retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** attempt;
+  // Retry rate limits and temporary server errors.
+  if (
+    (response.status === 429 || response.status >= 500) &&
+    method === "GET" &&
+    attempt < 3
+  ) {
+    const retryAfter = Number(
+      response.headers.get("retry-after")
+    );
 
-    console.log(`HTTP ${response.status}. Retrying in ${wait}ms.`);
+    const wait = retryAfter > 0
+      ? retryAfter * 1000
+      : 2000 * (attempt + 1);
+
+    console.warn(
+      `HTTP ${response.status}. ` +
+      `Retry ${attempt + 1}/3 in ${wait / 1000}s.`
+    );
+
     await sleep(wait);
 
     return request(url, options, attempt + 1);
@@ -234,14 +282,16 @@ async function request(url, options = {}, attempt = 0) {
 
   if (!response.ok) {
     const body = await response.text();
-    throw new Error(`HTTP ${response.status} ${url}: ${body.slice(0, 1000)}`);
+
+    throw new Error(
+      `HTTP ${response.status} ${url}: ${body.slice(0, 1000)}`
+    );
   }
 
   if (response.status === 204) return null;
 
   return response.json();
 }
-
 
 // ============================================================
 // PROPERTYWARE API
@@ -305,7 +355,7 @@ async function getPortfolios() {
 // PROPERTYWARE GENERAL LEDGER (30-day windows)
 // ============================================================
 
-const MAX_SPAN_DAYS = 29;
+const MAX_SPAN_DAYS = 7;
 
 async function getGLTransactions(portfolioId, startDate, endDate) {
   const transactions = new Map();
