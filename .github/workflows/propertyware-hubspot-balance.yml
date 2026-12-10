@@ -11,7 +11,7 @@ on:
       portfolio_name:
         description: "Portfolio name contains (leave blank for ALL active portfolios)"
         type: string
-        default: "1114 8th St"
+        default: ""
       history_start:
         description: "Pull GL history from this date (YYYY-MM-DD). Earlier = more API calls, more accurate Previous Balance"
         type: string
@@ -20,9 +20,10 @@ on:
         description: "Portfolio ID (optional, overrides name)"
         type: string
         default: ""
-  # Enable only after the single-portfolio test matches the UI:
+  # Automatic runs. Uncomment once a full dry run looks right. Scheduled runs take no
+  # inputs: they run MODE=live for ALL active portfolios, history from 2025-01-01.
   # schedule:
-  #   - cron: "0 4 * * *"   # daily 04:00 UTC
+  #   - cron: "0 */3 * * *"   # every 3 hours (UTC)
 
 concurrency:
   group: portfolio-balance-sync
