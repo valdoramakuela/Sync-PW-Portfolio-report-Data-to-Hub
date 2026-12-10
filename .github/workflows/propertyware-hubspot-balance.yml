@@ -1,4 +1,3 @@
-
 name: Portfolio balance sync (Propertyware -> HubSpot)
 
 on:
@@ -7,30 +6,23 @@ on:
       mode:
         description: "raw = inspect GL only, dry = compute and print, live = write to HubSpot"
         type: choice
-        options:
-          - raw
-          - dry
-          - live
+        options: [raw, dry, live]
         default: raw
-        required: true
-
       portfolio_name:
-        description: "Portfolio name to inspect"
+        description: "Portfolio name contains (leave blank for ALL active portfolios)"
         type: string
-        default: "Weijia Yao"
-        required: false
-
+        default: "1114 8th St"
       history_start:
-        description: "Pull GL history from this date (YYYY-MM-DD)"
+        description: "Pull GL history from this date (YYYY-MM-DD). Earlier = more API calls, more accurate Previous Balance"
         type: string
         default: "2025-01-01"
-        required: true
-
       portfolio_id:
         description: "Portfolio ID (optional, overrides name)"
         type: string
         default: ""
-        required: false
+  # Enable only after the single-portfolio test matches the UI:
+  # schedule:
+  #   - cron: "0 4 * * *"   # daily 04:00 UTC
 
 concurrency:
   group: portfolio-balance-sync
@@ -39,58 +31,33 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 60
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
 
-      - name: Inspect or sync Propertyware balances
+      - name: Run sync
         env:
           PW_CLIENT_ID: ${{ secrets.PW_CLIENT_ID }}
           PW_CLIENT_SECRET: ${{ secrets.PW_CLIENT_SECRET }}
           PW_SYSTEM_ID: ${{ secrets.PW_SYSTEM_ID }}
-
           HUBSPOT_ACCESS_TOKEN: ${{ secrets.HUBSPOT_ACCESS_TOKEN }}
           HS_OBJECT_TYPE: ${{ vars.HS_OBJECT_TYPE }}
-
-          MODE: ${{ inputs.mode || 'raw' }}
-          P_NAME: ${{ inputs.portfolio_name || 'Weijia Yao' }}
+          # Inputs go through env, not inline in the shell command.
+          MODE: ${{ inputs.mode || 'live' }}
+          P_NAME: ${{ inputs.portfolio_name }}
           P_ID: ${{ inputs.portfolio_id }}
+          SHOW_NAMES: ${{ vars.SHOW_NAMES }}   # optional: names printed in full during bulk runs
           HISTORY_START: ${{ inputs.history_start || '2025-01-01' }}
-
         run: |
           args=()
-
-          if [ -n "$P_ID" ]; then
-            args+=("--portfolio=$P_ID")
-          elif [ -n "$P_NAME" ]; then
-            args+=("--name=$P_NAME")
-          fi
-
+          if [ -n "$P_ID" ]; then args+=("--portfolio=$P_ID")
+          elif [ -n "$P_NAME" ]; then args+=("--name=$P_NAME"); fi
           case "$MODE" in
-            raw)
-              args+=(--raw)
-              ;;
-            dry)
-              args+=(--dry)
-              ;;
-            live)
-              ;;
-            *)
-              echo "Invalid MODE: $MODE"
-              exit 1
-              ;;
+            raw) args+=(--raw) ;;
+            dry) args+=(--dry) ;;
           esac
-
-          echo "Running mode: $MODE"
-          echo "Portfolio name: $P_NAME"
-          echo "Portfolio ID: ${P_ID:-Not specified}"
-          echo "History start: $HISTORY_START"
-
           node portfolio-balance-sync.js "${args[@]}"
