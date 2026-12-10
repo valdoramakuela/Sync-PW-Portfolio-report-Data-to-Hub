@@ -504,7 +504,7 @@ function printAccountBreakdown(transactions) {
     (result, entry) => {
       result.debit += entry.debit;
       result.credit += entry.credit;
-
+    await inspectPortfolioBills(portfolio.id);
       return result;
     },
     { debit: 0, credit: 0 }
@@ -869,6 +869,33 @@ function selectPortfolios(portfolios) {
   }
 
   return selected;
+}
+
+
+async function inspectPortfolioBills(portfolioId) {
+  console.log("\n======================================");
+  console.log("PROPERTYWARE UNPAID BILLS DIAGNOSTIC");
+  console.log("======================================");
+
+  const bills = await pwGetAll("/bills", {
+    portfolioID: portfolioId,
+    paid: false
+  });
+
+  console.log(`Bills retrieved: ${bills.length}`);
+
+  console.log("\nFIRST 10 BILL RECORDS:");
+  console.log(JSON.stringify(bills.slice(0, 10), null, 2));
+
+  console.log("\nBILL FIELD NAMES:");
+
+  if (bills.length > 0) {
+    console.log(Object.keys(bills[0]).join(", "));
+  } else {
+    console.log("No unpaid bills returned for this portfolio.");
+  }
+
+  console.log("\nBills diagnostic completed.");
 }
 
 
