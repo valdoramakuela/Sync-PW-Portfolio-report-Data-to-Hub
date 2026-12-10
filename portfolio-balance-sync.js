@@ -91,7 +91,10 @@ const BUCKETS = {
   // portfolio money (e.g. tenant prepayments, security deposits held there).
   // Their cash effect is subtracted from the balance. Fill in from the
   // "WHERE THE BANK BALANCE COMES FROM" table.
-  heldFunds: new Set([])
+  heldFunds: new Set([
+    1822294073, // SECDEP: tenant security deposits
+    2567962624  // RAMP: matched the Propertyware balance for Mitchell Dobbs; confirm what it is
+  ])
 };
 
 
