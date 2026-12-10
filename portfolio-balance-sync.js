@@ -12,7 +12,7 @@
  *
  * Optional env:
  *   HISTORY_START        GL history start (default 2025-01-01)
- *   DEDUCT_OWNER_DRAWS   "true" to subtract owner draws from the balance (default false)
+ *   ADD_BACK_OWNER_DRAWS "true" if the Propertyware balance does NOT reflect owner draws (default false)
  *   HS_ASOF_PROPERTY     HubSpot date property to stamp with the as-of date (default: none)
  *   P_ID / P_NAME        Portfolio selection (or --portfolio= / --name=)
  *
@@ -44,8 +44,8 @@ const CONFIG = {
     asOfProperty: process.env.HS_ASOF_PROPERTY || ""
   },
 
-  deductOwnerDraws:
-    String(process.env.DEDUCT_OWNER_DRAWS || "false").toLowerCase() === "true",
+  addBackOwnerDraws:
+    String(process.env.ADD_BACK_OWNER_DRAWS || "false").toLowerCase() === "true",
 
   requestTimeout: 60000
 };
@@ -54,29 +54,37 @@ const CONFIG = {
 // ============================================================
 // GL ACCOUNT MAPPING (by glaccountID)
 // ============================================================
-// income / expense verified from Weijia Yao's December 2026 GL.
-// ownerDraw is NOT part of the verified balance logic; see DEDUCT_OWNER_DRAWS.
+//
+// The portfolio balance is computed on a CASH basis from the operating bank
+// account: every payment in or out of the portfolio posts a debit/credit to
+// BANK-OPER, so the running net of that account is the balance. This does not
+// depend on classifying every income/expense account (RENT, REPAIR, LEASEFEE...).
+//
+// cashOper    = operating bank account(s) whose net debits make up the balance.
+// escrow      = bank account(s) holding security deposits (debit-positive).
+// ownerDraw   = owner draw account (draws also credit the bank, so they are
+//               already inside the bank balance).
+// mgmtFee     = reporting only.
+// adjustment  = "Adjustments to Owner Payment" accounts (if any).
+//
+// Verify cashOper/escrow IDs in raw mode (see the "bucket" column).
 
 const BUCKETS = {
-  income: new Set([
-    1822294081 // RENT
+  cashOper: new Set([
+    1822294066 // BANK-OPER
   ]),
 
-  expense: new Set([
-    1822294101 // MANAGE
+  escrow: new Set([]),
+
+  ownerDraw: new Set([
+    1822294094 // OWNDRW
   ]),
 
-  // Reporting only. Management fees are already inside "expense".
   mgmtFee: new Set([
     1822294101 // MANAGE
   ]),
 
-  ownerDraw: new Set([
-    1822294094 // OWNDRW (seen in raw output; confirm against the UI)
-  ]),
-
-  adjustment: new Set([]),
-  escrow: new Set([])
+  adjustment: new Set([])
 };
 
 
@@ -464,11 +472,9 @@ async function getUnpaidBills(portfolioId) {
 // ============================================================
 
 function validateBucketMapping() {
-  const missing = ["income", "expense"].filter(b => BUCKETS[b].size === 0);
-
-  if (missing.length) {
+  if (BUCKETS.cashOper.size === 0) {
     throw new Error(
-      `GL ACCOUNT MAPPING NOT CONFIGURED. Missing account IDs for: ${missing.join(", ")}. ` +
+      "GL ACCOUNT MAPPING NOT CONFIGURED. cashOper (operating bank account ID) is empty. " +
       "Run in raw mode and inspect the account breakdown."
     );
   }
@@ -476,7 +482,7 @@ function validateBucketMapping() {
 
 
 // ============================================================
-// BALANCE CALCULATION (cumulative through asOf)
+// BALANCE CALCULATION (cash basis, cumulative through asOf)
 // ============================================================
 
 function computeSummary(transactions, portfolioId, periodStart, asOf) {
@@ -487,14 +493,14 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
   );
 
   const s = {
-    prevExDraws: 0,    // income - expenses before the current month
-    income: 0,         // month to date
-    expenses: 0,       // month to date
-    mgmtFees: 0,       // month to date (subset of expenses)
-    adjustments: 0,    // month to date
-    escrow: 0,         // running balance through asOf
-    drawsBefore: 0,    // owner draws before the current month
-    drawsMtd: 0        // owner draws month to date
+    bankBefore: 0,   // operating bank net before the current month
+    cashIn: 0,       // bank debits, month to date
+    cashOut: 0,      // bank credits, month to date
+    mgmtFees: 0,     // month to date
+    adjustments: 0,  // month to date
+    escrow: 0,       // running balance through asOf
+    drawsBefore: 0,
+    drawsMtd: 0
   };
 
   for (const entry of entries) {
@@ -502,14 +508,13 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
 
     const id = Number(entry.accountId);
 
-    const isIncome = BUCKETS.income.has(id);
-    const isExpense = BUCKETS.expense.has(id);
-    const isMgmtFee = BUCKETS.mgmtFee.has(id);
-    const isOwnerDraw = BUCKETS.ownerDraw.has(id);
-    const isAdjustment = BUCKETS.adjustment.has(id);
+    const isBank = BUCKETS.cashOper.has(id);
     const isEscrow = BUCKETS.escrow.has(id);
+    const isOwnerDraw = BUCKETS.ownerDraw.has(id);
+    const isMgmtFee = BUCKETS.mgmtFee.has(id);
+    const isAdjustment = BUCKETS.adjustment.has(id);
 
-    if (!isIncome && !isExpense && !isOwnerDraw && !isAdjustment && !isEscrow) continue;
+    if (!isBank && !isEscrow && !isOwnerDraw && !isMgmtFee && !isAdjustment) continue;
 
     if (!entry.transactionDate) {
       throw new Error(`GL transaction ${entry.transactionId} has no txDate.`);
@@ -518,12 +523,21 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
     // Nothing after the as-of date counts toward "today's" balance.
     if (entry.transactionDate > asOf) continue;
 
-    const creditPositive = entry.credit - entry.debit;
     const debitPositive = entry.debit - entry.credit;
     const before = entry.transactionDate < periodStart;
 
     if (isEscrow) {
-      s.escrow += creditPositive;
+      s.escrow += debitPositive;
+      continue;
+    }
+
+    if (isBank) {
+      if (before) {
+        s.bankBefore += debitPositive;
+      } else {
+        s.cashIn += entry.debit;
+        s.cashOut += entry.credit;
+      }
       continue;
     }
 
@@ -533,30 +547,27 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
       continue;
     }
 
-    if (before) {
-      if (isIncome) s.prevExDraws += creditPositive;
-      if (isExpense) s.prevExDraws -= debitPositive;
-      continue;
-    }
+    if (before) continue;
 
-    if (isIncome) s.income += creditPositive;
-    if (isExpense) s.expenses += debitPositive;
     if (isMgmtFee) s.mgmtFees += debitPositive;
     if (isAdjustment) s.adjustments += debitPositive;
   }
 
-  const endingBeforeDraws = s.prevExDraws + s.income - s.expenses;
   const drawsToDate = s.drawsBefore + s.drawsMtd;
+  const bankEnding = s.bankBefore + s.cashIn - s.cashOut;
 
-  const deduct = CONFIG.deductOwnerDraws;
-  const previousBalance = deduct ? s.prevExDraws - s.drawsBefore : s.prevExDraws;
-  const endingBalance = deduct ? endingBeforeDraws - drawsToDate : endingBeforeDraws;
+  // Draws are already inside the bank balance. Only add them back if the
+  // Propertyware screen turns out not to reflect them.
+  const addBack = CONFIG.addBackOwnerDraws;
+  const endingBalance = addBack ? bankEnding + drawsToDate : bankEnding;
+  const previousBalance = addBack ? s.bankBefore + s.drawsBefore : s.bankBefore;
 
   return {
     as_of_date: asOf,
     previous_balance: roundMoney(previousBalance),
-    income: roundMoney(s.income),
-    expenses: roundMoney(s.expenses),
+    cash_in: roundMoney(s.cashIn),
+    cash_out_excl_owner_draws: roundMoney(s.cashOut - s.drawsMtd),
+    owner_draws_mtd: roundMoney(s.drawsMtd),
     mgmt_fees: roundMoney(s.mgmtFees),
     ending_balance: roundMoney(endingBalance),
     adjustments_to_owner_payment: roundMoney(s.adjustments),
@@ -566,10 +577,11 @@ function computeSummary(transactions, portfolioId, periodStart, asOf) {
     // Not derived yet; confirm the rule against the UI before using.
     available_to_portfolio: null,
 
-    // Owner draw visibility, so the UI comparison shows whether they matter.
+    // Both candidates, so a UI comparison shows which basis Propertyware uses.
+    balance_including_owner_draws: roundMoney(bankEnding),
+    balance_before_owner_draws: roundMoney(bankEnding + drawsToDate),
     owner_draws_to_date: roundMoney(drawsToDate),
-    ending_balance_before_owner_draws: roundMoney(endingBeforeDraws),
-    owner_draws_deducted: deduct
+    owner_draws_added_back: addBack
   };
 }
 
@@ -705,13 +717,23 @@ async function main() {
     throw new Error("HISTORY_START must be on or before the first day of the as-of month.");
   }
 
+  if (mode !== "raw" && historyStart >= start) {
+    const message =
+      `HISTORY_START (${historyStart}) is not before the as-of month (${start}). ` +
+      "Previous Balance and Ending Balance would ignore everything earlier. " +
+      "Use an earlier HISTORY_START, such as 2025-01-01.";
+
+    if (mode === "live") throw new Error(message);
+    console.warn(`WARNING: ${message}`);
+  }
+
   console.log("\n======================================");
   console.log("PROPERTYWARE -> HUBSPOT BALANCE SYNC");
   console.log("======================================");
   console.log(`MODE: ${mode}`);
   console.log(`Balances as of: ${asOf} (month starts ${start})`);
   console.log(`History start: ${historyStart}`);
-  console.log(`Owner draws deducted from balance: ${CONFIG.deductOwnerDraws}`);
+  console.log(`Owner draws added back to balance: ${CONFIG.addBackOwnerDraws}`);
 
   const portfolios = await getPortfolios();
   const selected = selectPortfolios(portfolios);
@@ -786,14 +808,6 @@ async function main() {
 
       results.push(result);
       console.log(JSON.stringify(result, null, 2));
-
-      if (!CONFIG.deductOwnerDraws && summary.owner_draws_to_date !== 0) {
-        console.warn(
-          `WARNING: ${portfolio.name} has ${summary.owner_draws_to_date} in owner draws since ` +
-          `${historyStart} that are NOT deducted. Compare with the Propertyware UI; ` +
-          "set DEDUCT_OWNER_DRAWS=true if the UI balance reflects them."
-        );
-      }
 
       if (mode === "dry") {
         if (hubSpotRecords) {
