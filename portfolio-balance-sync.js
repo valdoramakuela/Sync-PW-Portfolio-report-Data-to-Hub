@@ -93,6 +93,8 @@ const BUCKETS = {
   // "WHERE THE BANK BALANCE COMES FROM" table.
   heldFunds: new Set([
     1822294073, // SECDEP: tenant security deposits
+    1822294067, // BANK-SECDEP: security deposit bank (offsets SECDEP when deposits are swept)
+    1822294075, // PREPAY: tenant prepayments
     2567962624  // RAMP: matched the Propertyware balance for Mitchell Dobbs; confirm what it is
   ])
 };
@@ -481,6 +483,15 @@ function printBalanceDecomposition(transactions, portfolioId, asOf) {
 }
 
 
+// The portfolio record may carry fields behind other Management screen numbers
+// (for example a reserve or escrow amount). Printed so they can be compared to the UI.
+function printPortfolioRecord(portfolio) {
+  console.log("\n======================================");
+  console.log("PORTFOLIO RECORD (all fields returned by Propertyware)");
+  console.log("======================================");
+  console.log(JSON.stringify(portfolio, null, 2));
+}
+
 // ============================================================
 // PROPERTYWARE UNPAID BILLS
 // ============================================================
@@ -832,6 +843,8 @@ async function main() {
 
     console.log(`\nInspecting ${portfolio.name} (${portfolio.id}).`);
 
+    printPortfolioRecord(portfolio);
+
     const transactions = await getGLTransactions(portfolio.id, historyStart, asOf);
     console.log(`${transactions.length} GL transactions retrieved.`);
     printAccountBreakdown(transactions, portfolio.id);
@@ -880,6 +893,7 @@ async function main() {
 
       if (mode === "dry" && selected.length === 1) {
         printBalanceDecomposition(transactions, portfolio.id, asOf);
+        printPortfolioRecord(portfolio);
       }
       const bills = await getUnpaidBills(portfolio.id);
 
